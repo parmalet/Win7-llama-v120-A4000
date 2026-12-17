@@ -1,0 +1,234 @@
+name: Smoke Test llama.cpp v1.2.0 CUDA EXE-ONLY (Win7 + A4000)
+
+# ============================================================================
+# 作用：对 v1.2.0 CUDA exe-only 线产出的 PASS artifact 做云端冒烟。
+# 能测（runner 无 GPU）：
+#   1. 两版 exe 存在；CPU 版 --version 成功（验证补丁/静态链接/ICE 规避未破坏 exe）
+#   2. VERSION=v1.2.x + PACKAGING=EXE-ONLY 指纹
+#   3. 【关键】CUDA artifact 只含 exe/txt，绝无 DLL —— 防打包回归把 DLL 带回来
+#   4. dumpbin 打印 CUDA DLL 导入清单（cublas/cublasLt），作为"目标机需自备"实证
+#   5. WIN7-AUDIT.txt 无 [FAIL]
+#   6. CPU 版 /v1/models + tools chat 链路通
+# 测不了（必须内网 Win7 + A4000）：
+#   - 目标机 CUDA 11.4 三件套是否就位（见 EXE-ONLY-DEPS.txt，启动前 dir 核对）
+#   - -ngl 99 / Qwen4 GSQ IQ3_XXS 真实加载 / 显存 / 吞吐 / 无 248319 循环
+# ============================================================================
+
+on:
+  workflow_dispatch:
+    inputs:
+      run_id:
+        description: '构建 run 的 ID（可选，留空=自动找最近成功构建）'
+        required: false
+        type: string
+      test_model_repo:
+        description: '冒烟测试用 GGUF 的 HF 仓库'
+        required: false
+        type: string
+        default: 'Qwen/Qwen2.5-0.5B-Instruct-GGUF'
+      test_model_file:
+        description: '冒烟测试用 GGUF 文件名（小模型，仅验链路）'
+        required: false
+        type: string
+        default: 'qwen2.5-0.5b-instruct-q4_k_m.gguf'
+
+permissions:
+  actions: read
+  contents: read
+
+jobs:
+  smoke:
+    runs-on: windows-2022
+    timeout-minutes: 45
+
+    steps:
+      - name: Checkout (for scripts, optional)
+        uses: actions/checkout@v4
+
+      - name: Download CPU PASS artifact
+        uses: dawidd6/action-download-artifact@v6
+        with:
+          github_token: ${{ secrets.GITHUB_TOKEN }}
+          workflow: build-v120-a4000-cuda-exeonly.yml
+          workflow_conclusion: success
+          name: llama-v1.2.0-win7-cuda-exeonly-cpu-PASS
+          path: artifacts/cpu
+          run_id: ${{ inputs.run_id }}
+          if_no_artifact_found: fail
+
+      - name: Download CUDA EXE-ONLY PASS artifact
+        uses: dawidd6/action-download-artifact@v6
+        with:
+          github_token: ${{ secrets.GITHUB_TOKEN }}
+          workflow: build-v120-a4000-cuda-exeonly.yml
+          workflow_conclusion: success
+          name: llama-v1.2.0-win7-cuda-exeonly-cuda-PASS
+          path: artifacts/cuda
+          run_id: ${{ inputs.run_id }}
+          if_no_artifact_found: fail
+
+      # ---------- 1. exe 完整性 ----------
+      - name: Verify exe integrity
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $cpu = ".\artifacts\cpu\llama-server.exe"
+          $cu  = ".\artifacts\cuda\llama-server.exe"
+          foreach ($exe in @($cpu, $cu)) {
+            if (-not (Test-Path $exe)) { throw "MISSING EXE: $exe" }
+            Write-Host "FOUND $exe ($([math]::Round((Get-Item $exe).Length/1MB,2)) MB)"
+          }
+          Write-Host "=== CPU llama-server.exe --version ==="
+          & $cpu --version
+          if ($LASTEXITCODE -ne 0) { throw "CPU exe --version failed (loader/CRT issue?)" }
+          Write-Host "CUDA exe: static check only (runner has no GPU)"
+          $global:LASTEXITCODE = 0
+
+      # ---------- 2. EXE-ONLY 指纹 + 无 DLL 硬断言 + CUDA 导入清单 ----------
+      - name: Verify EXE-ONLY packaging & CUDA import manifest
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $vt = ".\artifacts\cuda\VERSION.txt"
+          if (-not (Test-Path $vt)) { throw "MISSING VERSION.txt in CUDA artifact" }
+          $vtRaw = Get-Content $vt -Raw
+          if ($vtRaw -notmatch 'v1\.2\.') { throw "VERSION.txt lacks v1.2.x fingerprint." }
+          if ($vtRaw -notmatch 'EXE-ONLY') { throw "VERSION.txt lacks EXE-ONLY packaging marker." }
+          Write-Host "VERSION_FINGERPRINT_OK (v1.2.x, EXE-ONLY)"
+
+          Write-Host "=== CUDA EXE-ONLY artifact contents ==="
+          Get-ChildItem ".\artifacts\cuda" | Format-Table Name,Length -AutoSize
+
+          # 【核心】EXE-ONLY 硬断言：包内绝不能有 DLL
+          $dlls = Get-ChildItem ".\artifacts\cuda" -File -ErrorAction SilentlyContinue |
+                  Where-Object { $_.Extension -ieq '.dll' }
+          if ($dlls) {
+            Write-Host ("LEAKED DLL(s): " + ($dlls.Name -join ', '))
+            throw "EXE-ONLY package contains DLL(s) - packaging regression."
+          }
+          Write-Host "EXE_ONLY_NO_DLL_OK"
+
+          # WIN7-AUDIT.txt 须无 [FAIL]
+          $auditLog = ".\artifacts\cuda\WIN7-AUDIT.txt"
+          if (Test-Path $auditLog) {
+            $a = Get-Content $auditLog -Raw
+            if ($a -match '\[FAIL\]') { throw "WIN7-AUDIT.txt has [FAIL] - package not Win7-clean." }
+            Write-Host "WIN7_AUDIT_LOG_OK (no [FAIL])"
+          } else {
+            Write-Warning "WIN7-AUDIT.txt not found."
+          }
+
+          # dumpbin 打印 CUDA DLL 导入清单
+          $vswhere = "C:\Program Files (x86)\Microsoft Visual Studio\Installer\vswhere.exe"
+          $dumpbin = $null
+          if (Test-Path $vswhere) {
+            $vsRoot = & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath 2>$null
+            if ($vsRoot) {
+              $dumpbin = Get-ChildItem (Join-Path $vsRoot "VC\Tools\MSVC") -Recurse -Filter dumpbin.exe -ErrorAction SilentlyContinue |
+                         Where-Object { $_.FullName -match "Hostx64\\x64" } | Select-Object -First 1 -ExpandProperty FullName
+            }
+          }
+          if ($dumpbin) {
+            $imports = (& $dumpbin -imports ".\artifacts\cuda\llama-server.exe" 2>$null) -join "`n"
+            $cudaDeps = @('cublas64_11.dll','cublasLt64_11.dll','cudart64_110.dll','nvcuda.dll') |
+                        Where-Object { $imports -match $_ }
+            Write-Host "CUDA DLL imports (target machine MUST have these except nvcuda): $($cudaDeps -join ', ')"
+          } else {
+            Write-Warning "dumpbin not found; skip import manifest."
+          }
+          $szCpu = (Get-Item ".\artifacts\cpu\llama-server.exe").Length
+          $szCu  = (Get-Item ".\artifacts\cuda\llama-server.exe").Length
+          Write-Host ("exe size: CPU={0} MB, CUDA={1} MB" -f [math]::Round($szCpu/1MB,1), [math]::Round($szCu/1MB,1))
+          $global:LASTEXITCODE = 0
+
+      # ---------- 3. 下载小模型 ----------
+      - name: Download tiny test model (~400MB, link check only)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $repo = '${{ inputs.test_model_repo }}'
+          $file = '${{ inputs.test_model_file }}'
+          $urls = @("https://huggingface.co/$repo/resolve/main/$file",
+                    "https://hf-mirror.com/$repo/resolve/main/$file")
+          $ok = $false
+          foreach ($u in $urls) {
+            try {
+              Write-Host "Downloading from $u ..."
+              Invoke-WebRequest -Uri $u -OutFile test.gguf -UseBasicParsing -TimeoutSec 900
+              $ok = $true; break
+            } catch { Write-Warning "download failed from $u : $($_.Exception.Message)" }
+          }
+          if (-not $ok) { throw "test model download failed from all mirrors" }
+          $sz = (Get-Item test.gguf).Length
+          Write-Host "downloaded test.gguf: $([math]::Round($sz/1MB,1)) MB"
+          if ($sz -lt 100MB) { throw "test.gguf too small ($sz bytes)" }
+
+      # ---------- 4. 起 CPU 服务 + API 链路 ----------
+      - name: API smoke test (CPU variant)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $model = (Join-Path $pwd "test.gguf")
+          $server = (Resolve-Path ".\artifacts\cpu\llama-server.exe").Path
+          $log = Join-Path $pwd "server.out.log"
+          $err = Join-Path $pwd "server.err.log"
+          Write-Host "=== Starting v1.2.0 CPU server on 127.0.0.1:8080 ==="
+          $proc = Start-Process -FilePath $server `
+            -ArgumentList @("-m", $model, "--jinja", "-c", "4096", "--host", "127.0.0.1", "--port", "8080", "-t", "4") `
+            -PassThru -RedirectStandardOutput $log -RedirectStandardError $err -WindowStyle Hidden
+          try {
+            $ready = $false
+            for ($i = 0; $i -lt 90; $i++) {
+              Start-Sleep -Seconds 2
+              try {
+                $r = Invoke-WebRequest -Uri "http://127.0.0.1:8080/health" -TimeoutSec 3 -UseBasicParsing
+                if ($r.StatusCode -eq 200) { $ready = $true; break }
+              } catch {}
+              if ($proc.HasExited) { break }
+            }
+            if (-not $ready) {
+              if (Test-Path $err) { Get-Content $err -Tail 60 }
+              throw "v1.2.0 CPU server did not become ready on 8080"
+            }
+            Write-Host "SERVER_READY"
+            $models = Invoke-RestMethod -Uri "http://127.0.0.1:8080/v1/models" -TimeoutSec 15
+            if (-not $models.data -or $models.data.Count -lt 1) { throw "/v1/models returned no models" }
+            Write-Host "MODELS_OK"
+            $payload = @{
+              messages = @(@{ role = "user"; content = "Use the get_weather tool to check weather in Beijing." })
+              tools = @(@{ type = "function"; function = @{
+                name = "get_weather"; description = "Get current weather for a city"
+                parameters = @{ type = "object"; properties = @{ city = @{ type = "string"; description = "City name" } }; required = @("city") }
+              } })
+              tool_choice = "auto"; temperature = 0; max_tokens = 256
+            } | ConvertTo-Json -Depth 12
+            $chat = Invoke-RestMethod -Uri "http://127.0.0.1:8080/v1/chat/completions" `
+              -Method Post -ContentType "application/json" -Body $payload -TimeoutSec 180
+            Write-Host "finish_reason: $($chat.choices[0].finish_reason)"
+            if ($chat.choices[0].message.tool_calls) { Write-Host "TOOL_CALLS_OK" }
+            else { Write-Warning "no tool_calls from tiny model; HTTP 200 + valid JSON => API path OK." }
+            Write-Host "API_SMOKE_OK"
+          } finally {
+            if ($proc -and -not $proc.HasExited) { Stop-Process -Id $proc.Id -Force }
+            Write-Host "server stopped."
+          }
+
+      # ---------- 5. 汇总 ----------
+      - name: Summary
+        if: always()
+        shell: pwsh
+        run: |
+          $result = if ('${{ job.status }}' -eq 'success') { 'ALL SMOKE TESTS PASSED' } else { 'SMOKE TEST FAILED - see failed step log' }
+          $lines = @(
+            "## v1.2.0 CUDA EXE-ONLY smoke: $result",
+            "",
+            "- 步骤 1：exe 存在性 + CPU --version",
+            "- 步骤 2：VERSION=v1.2.x/EXE-ONLY + 包内无 DLL + WIN7-AUDIT 无 [FAIL] + CUDA 导入清单",
+            "- 步骤 4：CPU API/tools 链路",
+            "",
+            "注 1：runner 无 GPU，CUDA 版只静态验证，未测 -ngl 99 / Qwen4 真实推理。",
+            "注 2：内网 Win7+A4000 启动前先核对目标机 CUDA 11.4 三件套：",
+            "      dir C:\Windows\System32\cudart64_110.dll 及 exe 同目录的 cublas64_11.dll / cublasLt64_11.dll。",
+            "      缺 cublas 会报 0xc0000135（见包内 EXE-ONLY-DEPS.txt）。"
+          )
+          $lines | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
