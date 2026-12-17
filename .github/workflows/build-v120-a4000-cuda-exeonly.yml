@@ -252,7 +252,9 @@ jobs:
         shell: pwsh
         id: audit
         run: |
-          $exe = if ('${{ matrix.variant }}' -eq 'cuda') { 'build-cuda\llama-server.exe' } else { 'build-cpu\bin\Release\llama-server.exe' }
+          # 与 Stage deployables 共用同一 $src 定义，避免审计路径漏 \bin\ 级
+          $src = if ('${{ matrix.variant }}' -eq 'cuda') { 'build-cuda\bin' } else { 'build-cpu\bin\Release' }
+          $exe = Join-Path $src 'llama-server.exe'
           if (-not (Test-Path $exe)) { throw "exe not found for audit: $exe" }
           . .\import-audit-exeonly.ps1 -Path $exe
 
